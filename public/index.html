@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Instagram Multi-Account Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+  <style>
+    body{font-family:Inter,Arial;margin:0;background:#071028;color:#e6eef6;direction:rtl}
+    header{padding:16px 20px;display:flex;justify-content:space-between;align-items:center;background:linear-gradient(90deg,#072037,#04202e)}
+    .container{padding:18px}
+    .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+    select,input,button{padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:transparent;color:inherit}
+    .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px}
+    .kpi{background:#082033;padding:12px;border-radius:10px}
+    .card{background:#071827;padding:12px;border-radius:10px;margin-bottom:12px}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:8px;border-bottom:1px solid rgba(255,255,255,0.03);font-size:13px}
+    .flex{display:flex;gap:8px;align-items:center}
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>لوحة تحكم — Instagram Multi-Account</strong></div>
+    <div class="flex">
+      <button id="refreshBtn">🔄 تحديث</button>
+      <button id="compareBtn">📊 قارن حسابين</button>
+      <button id="exportBtn">⬇ تصدير Excel</button>
+    </div>
+  </header>
+  <div class="container">
+    <div class="controls">
+      <label>الحساب:
+        <select id="accountSel"></select>
+      </label>
+      <label>المدة:
+        <select id="rangeSel">
+          <option value="7">آخر 7 أيام</option>
+          <option value="30" selected>آخر 30 يوم</option>
+          <option value="90">آخر 90 يوم</option>
+        </select>
+      </label>
+      <label>بحث:
+        <input id="q" placeholder="ابحث عن منشور أو معرف..." />
+      </label>
+      <div id="status" style="margin-left:10px;color:#9fb7c9"></div>
+    </div>
+
+    <div class="kpis" id="kpiRow">
+      <div class="kpi"><div class="muted">الظهور</div><div id="imp">—</div></div>
+      <div class="kpi"><div class="muted">الوصول</div><div id="reach">—</div></div>
+      <div class="kpi"><div class="muted">مشاهدات الملف</div><div id="profile">—</div></div>
+      <div class="kpi"><div class="muted">نقرات الموقع</div><div id="clicks">—</div></div>
+    </div>
+
+    <div class="card">
+      <canvas id="mainChart" height="120"></canvas>
+    </div>
+
+    <div class="card">
+      <h4>تفصيل المنشورات</h4>
+      <div style="max-height:320px;overflow:auto">
+        <table id="postsTable"><thead><tr><th>تاريخ</th><th>id</th><th>نوع</th><th>caption</th><th>impr</th><th>reach</th><th>eng</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    let accounts = [];
+    let state = {labels:[],datasets:[],posts:[]};
+
+    async function loadAccounts(){
+      const r = await fetch('/api/accounts');
+      const j = await r.json();
+      if(!j.success) return alert('فشل جلب الحسابات');
+      accounts = j.accounts;
+      const sel = document.getElementById('accountSel');
+      sel.innerHTML = '';
+      accounts.forEach(a=> sel.append(new Option(a.name+' ('+a.id+')', a.idx)));
+    }
+
+    async function loadInsights(){
+      const sel = document.getElementById('accountSel');
+      if(!sel.value) return alert('اختر حسابًا');
+      document.getElementById('status').innerText = 'جاري التحميل...';
+      const res = await fetch('/api/insights?account=' + sel.value);
+      const j = await res.json();
+      if(!j.success){ document.getElementById('status').innerText = 'خطأ: ' + (j.error||''); return; }
+      state.raw = j.data;
+      processMetrics(j.data);
+      document.getElementById('status').innerText = 'تم التحديث';
+    }
+
+    function processMetrics(data){
+      // data: object with metric keys each containing Graph API response (data array)
+      const labelsSet = new Set();
+      const metricMap = {};
+      for(const k in data){
+        if(data[k] && data[k].data && Array.isArray(data[k].data) && data[k].data.length){
+          // data[k].data[0].values [...]
+          const values = data[k].data[0].values || [];
+          metricMap[k] = values.map(v=> ({date: new Date(v.end_time).toISOString().split('T')[0], value: (typeof v.value === 'object' ? (Array.isArray(v.value)? v.value.reduce((a,b)=>a+Number(b||0),0):0) : Number(v.value||0)) }));
+          metricMap[k].forEach(it => labelsSet.add(it.date));
+        }
+      }
+      const labels = Array.from(labelsSet).sort();
+      state.labels = labels;
+      state.datasets = [];
+      for(const k in metricMap){
+        const series = labels.map(d => {
+          const found = metricMap[k].find(x=>x.date===d);
+          return found ? found.value : 0;
+        });
+        state.datasets.push({label:k,data:series});
+      }
+      renderKPIs();
+      renderChart();
+    }
+
+    function renderKPIs(){
+      const sum = arr => arr.reduce((s,x)=>s+(Number(x)||0),0);
+      const find = name => (state.datasets.find(d=>d.label.toLowerCase().includes(name))||{data:[]}).data;
+      document.getElementById('imp').innerText = sum(find('impression')).toLocaleString();
+      document.getElementById('reach').innerText = sum(find('reach')).toLocaleString();
+      document.getElementById('profile').innerText = sum(find('profile')).toLocaleString();
+      document.getElementById('clicks').innerText = sum(find('website_click')).toLocaleString();
+    }
+
+    let chart;
+    function renderChart(){
+      const ctx = document.getElementById('mainChart').getContext('2d');
+      if(chart) chart.destroy();
+      const ds = state.datasets.slice(0,3).map(d=>({label:d.label,data:d.data,fill:false,tension:0.3}));
+      chart = new Chart(ctx,{type:'line',data:{labels:state.labels.map(l=>new Date(l).toLocaleDateString('ar-EG')),datasets:ds},options:{responsive:true,interaction:{mode:'index',intersect:false}}});
+    }
+
+    async function loadPosts(){
+      const sel = document.getElementById('accountSel');
+      const r = await fetch('/api/media?account=' + sel.value + '&limit=50');
+      const j = await r.json();
+      if(!j.success){ alert('خطأ في جلب المنشورات'); return; }
+      const tbody = document.querySelector('#postsTable tbody');
+      tbody.innerHTML = '';
+      for(const p of j.data){
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${new Date(p.timestamp||'').toLocaleString()}</td><td>${p.id}</td><td>${p.media_type||''}</td><td>${(p.caption||'').slice(0,60)}</td><td>${p.impressions||0}</td><td>${p.reach||0}</td><td>${p.engagement||0}</td>`;
+        tbody.appendChild(tr);
+      }
+    }
+
+    document.getElementById('refreshBtn').addEventListener('click', ()=>{ loadInsights(); loadPosts(); });
+    document.getElementById('compareBtn').addEventListener('click', async ()=>{
+      const a1 = prompt('اختر رقم الحساب الأول (index) — اطلع على القائمة'); 
+      const a2 = prompt('اختر رقم الحساب الثاني (index)');
+      if(a1===null || a2===null) return;
+      const r = await fetch(`/api/compare?acc1=${a1}&acc2=${a2}`);
+      const j = await r.json();
+      if(!j.success){ alert('خطأ مقارنة: '+(j.error||'')); return; }
+      // simple comparison: build two series of impressions sum per day
+      const buildSeries = (obj)=>{
+        const map = {};
+        for(const k in obj){
+          if(obj[k] && obj[k].data && obj[k].data.length){
+            obj[k].data[0].values.forEach(v=>{ const d=new Date(v.end_time).toISOString().split('T')[0]; map[d]=(map[d]||0)+ (typeof v.value==='object' ? (Array.isArray(v.value)? v.value.reduce((a,b)=>a+Number(b||0),0):0) : Number(v.value||0)); });
+          }
+        }
+        return map;
+      };
+      const s1 = buildSeries(j.compare.a1);
+      const s2 = buildSeries(j.compare.a2);
+      const labels = Array.from(new Set([...(Object.keys(s1)),...(Object.keys(s2))])).sort();
+      state.labels = labels;
+      state.datasets = [{label:'acc1',data:labels.map(l=>s1[l]||0)},{label:'acc2',data:labels.map(l=>s2[l]||0)}];
+      renderChart();
+      alert('انتهت المقارنة — انظر المخطط');
+    });
+
+    document.getElementById('exportBtn').addEventListener('click', ()=>{
+      if(!state.labels.length) return alert('لا بيانات للتصدير');
+      const wb = XLSX.utils.book_new();
+      const header = ['date', ...state.datasets.map(d=>d.label)];
+      const aoa = [header];
+      for(let i=0;i<state.labels.length;i++){
+        const row=[state.labels[i]];
+        for(const d of state.datasets) row.push(d.data[i]||0);
+        aoa.push(row);
+      }
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      XLSX.utils.book_append_sheet(wb, ws, 'Summary');
+      const wbout = XLSX.write(wb, {bookType:'xlsx', type:'array'});
+      saveAs(new Blob([wbout],{type:'application/octet-stream'}),'ig-multi-account.xlsx');
+    });
+
+    // init
+    (async ()=>{
+      await loadAccounts();
+      if(document.getElementById('accountSel').options.length) document.getElementById('accountSel').selectedIndex = 0;
+      await loadInsights();
+      await loadPosts();
+    })();
+  </script>
+</body>
+</html>
